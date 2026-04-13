@@ -1,0 +1,40 @@
+version: '3.8'
+
+services:
+  sentiment-api:
+    build: .
+    container_name: sentiment-api
+    ports:
+      - "5000:5000"
+    environment:
+      - MODELS_DIR=/app/models/custom
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - PORT=5000
+    volumes:
+      - model_storage:/app/models/custom
+    depends_on:
+      - redis
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 4G
+        reservations:
+          memory: 2G
+
+  redis:
+    image: redis:7-alpine
+    container_name: sentiment-redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    restart: unless-stopped
+    command: redis-server --appendonly yes
+
+volumes:
+  model_storage:
+    driver: local
+  redis_data:
+    driver: local
