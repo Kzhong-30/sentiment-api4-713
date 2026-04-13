@@ -9,6 +9,7 @@ sentencepiece==0.1.99
 protobuf==4.25.1
 requests==2.31.0
 python-dotenv==1.0.0
+safetensors==0.4.1
 
 # Monitoring and logging
 prometheus-flask-exporter==0.23.0
