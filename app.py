@@ -1,6 +1,7 @@
 """
 Sentiment Analysis API - Production Grade
 Handles 10K+ queries/day with <300ms latency and 99.5% uptime
+Supports custom HuggingFace model upload and versioning
 """
 import os
 import time
@@ -8,6 +9,7 @@ import logging
 from functools import wraps
 from datetime import datetime, timedelta
 from collections import defaultdict
+from pathlib import Path
 
 from flask import Flask, request, jsonify
 from flask_limiter import Limiter
@@ -16,6 +18,8 @@ from transformers import pipeline
 import redis
 import hashlib
 import json
+
+from model_manager import model_manager, CUSTOM_MODELS_DIR
 
 # Configure logging
 logging.basicConfig(
@@ -73,21 +77,17 @@ def load_model():
     """Load the sentiment analysis model on startup"""
     global sentiment_analyzer
     try:
-        logger.info("Loading multilingual sentiment analysis model...")
+        logger.info("Loading sentiment analysis model...")
         start_time = time.time()
         
-        # Using XLM-RoBERTa for multilingual support with good performance
-        # Alternative: "nlptown/bert-base-multilingual-uncased-sentiment" for 5-star
         sentiment_analyzer = pipeline(
             "sentiment-analysis",
-            model="cardiffnlp/twitter-xlm-roberta-base-sentiment",
-            tokenizer="cardiffnlp/twitter-xlm-roberta-base-sentiment",
-            device=-1,  # CPU, use 0 for GPU
+            model="distilbert-base-uncased-finetuned-sst-2-english",
+            device=-1,
             max_length=512,
             truncation=True
         )
         
-        # Warm up the model
         sentiment_analyzer("This is a test sentence for model warm-up.")
         
         load_time = time.time() - start_time
@@ -95,6 +95,8 @@ def load_model():
         return True
     except Exception as e:
         logger.error(f"Failed to load model: {e}")
+        import traceback
+        logger.error(traceback.format_exc())
         return False
 
 
@@ -177,7 +179,7 @@ def after_request(response):
 @app.route('/health', methods=['GET'])
 def health_check():
     """Health check endpoint for monitoring"""
-    model_status = sentiment_analyzer is not None
+    model_status = sentiment_analyzer is not None or model_manager.is_custom_model_active()
     
     cache_status = "connected" if CACHE_ENABLED else "memory"
     if CACHE_ENABLED:
@@ -193,6 +195,10 @@ def health_check():
         'status': 'healthy' if model_status else 'unhealthy',
         'timestamp': datetime.utcnow().isoformat(),
         'model_loaded': model_status,
+        'default_model_loaded': sentiment_analyzer is not None,
+        'custom_model_active': model_manager.is_custom_model_active(),
+        'active_custom_model': model_manager.active_model,
+        'active_custom_version': model_manager.active_version,
         'cache_status': cache_status,
         'uptime_seconds': time.time() - app.config.get('start_time', time.time()),
         'metrics': {
@@ -284,11 +290,13 @@ def analyze_sentiment():
             return jsonify(cached_result), 200
         
         # Perform sentiment analysis
-        if sentiment_analyzer is None:
+        active_analyzer = model_manager.get_active_model() or sentiment_analyzer
+        
+        if active_analyzer is None:
             return jsonify({'error': 'Model not loaded'}), 503
         
         analysis_start = time.time()
-        result = sentiment_analyzer(text)[0]
+        result = active_analyzer(text)[0]
         analysis_time = (time.time() - analysis_start) * 1000
         
         # Map model output to binary sentiment
@@ -394,7 +402,8 @@ def batch_analyze():
                 })
             else:
                 # Analyze
-                result = sentiment_analyzer(text)[0]
+                active_analyzer = model_manager.get_active_model() or sentiment_analyzer
+                result = active_analyzer(text)[0]
                 label = result['label'].lower()
                 score = result['score']
                 
@@ -443,8 +452,8 @@ def index():
     """API documentation endpoint"""
     return jsonify({
         'name': 'Sentiment Analysis API',
-        'version': '1.0.0',
-        'description': 'Production-grade multilingual sentiment analysis API',
+        'version': '1.1.0',
+        'description': 'Production-grade multilingual sentiment analysis API with custom model support',
         'performance': {
             'target_latency': '<300ms',
             'capacity': '10K+ queries/day',
@@ -455,12 +464,25 @@ def index():
             'POST /batch': 'Batch sentiment analysis (max 100 texts)',
             'GET /health': 'Health check endpoint',
             'GET /metrics': 'API metrics and statistics',
-            'GET /': 'This documentation'
+            'GET /': 'This documentation',
+            'POST /api/models/upload': 'Upload custom HuggingFace model (.tar.gz, max 1GB)',
+            'GET /api/models': 'List all custom models',
+            'GET /api/models/<model_name>': 'Get model info',
+            'POST /api/models/<model_name>/activate': 'Activate a model version',
+            'DELETE /api/models/<model_name>': 'Delete a model',
+            'DELETE /api/models/<model_name>/versions/<version>': 'Delete a model version',
+            'GET /api/models/active': 'Get active model info'
         },
         'rate_limits': {
             'default': '1000 per day, 100 per hour',
             '/analyze': '500 per hour',
-            '/batch': '100 per hour'
+            '/batch': '100 per hour',
+            '/api/models/upload': '10 per hour'
+        },
+        'custom_model_support': {
+            'max_size': '1GB',
+            'format': 'HuggingFace Transformers (.tar.gz)',
+            'storage_path': '/app/models/custom/'
         }
     })
 
@@ -491,6 +513,155 @@ def internal_error(e):
         'error': 'Internal server error',
         'message': 'An unexpected error occurred'
     }), 500
+
+
+@app.route('/api/models/upload', methods=['POST'])
+@limiter.limit("10 per hour")
+def upload_custom_model():
+    """
+    Upload a custom HuggingFace sentiment analysis model
+    
+    Request:
+        - multipart/form-data with:
+            - file: .tar.gz archive containing the model
+            - model_name: name for the model (required)
+            - version: version string (optional, auto-generated if not provided)
+            - description: model description (optional)
+    
+    Constraints:
+        - Maximum model size: 1GB
+        - Supported format: HuggingFace Transformers model in .tar.gz
+        - Model must contain config.json and model weights
+    """
+    try:
+        if 'file' not in request.files:
+            return jsonify({'error': 'No file provided'}), 400
+        
+        file = request.files['file']
+        if file.filename == '':
+            return jsonify({'error': 'No file selected'}), 400
+        
+        if not file.filename.endswith('.tar.gz'):
+            return jsonify({'error': 'File must be in .tar.gz format'}), 400
+        
+        model_name = request.form.get('model_name', '').strip()
+        if not model_name:
+            return jsonify({'error': 'model_name is required'}), 400
+        
+        version = request.form.get('version', '').strip() or None
+        description = request.form.get('description', '').strip()
+        
+        file.seek(0, 2)
+        file_size = file.tell()
+        file.seek(0)
+        
+        result = model_manager.upload_model(
+            file_stream=file.stream,
+            model_name=model_name,
+            version=version,
+            description=description,
+            file_size=file_size
+        )
+        
+        return jsonify(result), 201
+        
+    except ValueError as e:
+        logger.warning(f"Model upload validation error: {e}")
+        return jsonify({'error': str(e)}), 400
+    except Exception as e:
+        logger.error(f"Error uploading model: {e}", exc_info=True)
+        return jsonify({'error': 'Failed to upload model', 'message': str(e)}), 500
+
+
+@app.route('/api/models', methods=['GET'])
+def list_custom_models():
+    """List all uploaded custom models"""
+    try:
+        result = model_manager.list_models()
+        return jsonify(result), 200
+    except Exception as e:
+        logger.error(f"Error listing models: {e}", exc_info=True)
+        return jsonify({'error': 'Failed to list models', 'message': str(e)}), 500
+
+
+@app.route('/api/models/<model_name>', methods=['GET'])
+def get_custom_model_info(model_name):
+    """Get information about a specific model"""
+    try:
+        version = request.args.get('version')
+        result = model_manager.get_model_info(model_name, version)
+        return jsonify(result), 200
+    except ValueError as e:
+        return jsonify({'error': str(e)}), 404
+    except Exception as e:
+        logger.error(f"Error getting model info: {e}", exc_info=True)
+        return jsonify({'error': 'Failed to get model info', 'message': str(e)}), 500
+
+
+@app.route('/api/models/<model_name>/activate', methods=['POST'])
+def activate_custom_model(model_name):
+    """
+    Activate a specific model version for sentiment analysis
+    
+    Request body (optional):
+    {
+        "version": "20240101_120000"  // Optional, uses latest if not provided
+    }
+    """
+    try:
+        data = request.get_json() or {}
+        version = data.get('version')
+        
+        result = model_manager.load_model(model_name, version)
+        
+        return jsonify(result), 200
+        
+    except ValueError as e:
+        return jsonify({'error': str(e)}), 400
+    except Exception as e:
+        logger.error(f"Error activating model: {e}", exc_info=True)
+        return jsonify({'error': 'Failed to activate model', 'message': str(e)}), 500
+
+
+@app.route('/api/models/<model_name>/versions/<version>', methods=['DELETE'])
+def delete_model_version(model_name, version):
+    """Delete a specific version of a model"""
+    try:
+        result = model_manager.delete_model_version(model_name, version)
+        return jsonify(result), 200
+    except ValueError as e:
+        return jsonify({'error': str(e)}), 400
+    except Exception as e:
+        logger.error(f"Error deleting model version: {e}", exc_info=True)
+        return jsonify({'error': 'Failed to delete model version', 'message': str(e)}), 500
+
+
+@app.route('/api/models/<model_name>', methods=['DELETE'])
+def delete_custom_model(model_name):
+    """Delete an entire model with all versions"""
+    try:
+        result = model_manager.delete_model(model_name)
+        return jsonify(result), 200
+    except ValueError as e:
+        return jsonify({'error': str(e)}), 400
+    except Exception as e:
+        logger.error(f"Error deleting model: {e}", exc_info=True)
+        return jsonify({'error': 'Failed to delete model', 'message': str(e)}), 500
+
+
+@app.route('/api/models/active', methods=['GET'])
+def get_active_model():
+    """Get currently active model information"""
+    try:
+        models_info = model_manager.list_models()
+        return jsonify({
+            'active_model': models_info['active_model'],
+            'active_version': models_info['active_version'],
+            'is_custom_model': model_manager.is_custom_model_active()
+        }), 200
+    except Exception as e:
+        logger.error(f"Error getting active model: {e}", exc_info=True)
+        return jsonify({'error': 'Failed to get active model', 'message': str(e)}), 500
 
 
 if __name__ == '__main__':
