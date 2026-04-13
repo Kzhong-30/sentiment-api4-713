@@ -8,6 +8,8 @@ import logging
 from functools import wraps
 from datetime import datetime, timedelta
 from collections import defaultdict
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 from flask import Flask, request, jsonify
 from flask_limiter import Limiter
@@ -16,6 +18,9 @@ from transformers import pipeline
 import redis
 import hashlib
 import json
+
+# Import model manager
+from model_manager import model_manager
 
 # Configure logging
 logging.basicConfig(
@@ -455,7 +460,15 @@ def index():
             'POST /batch': 'Batch sentiment analysis (max 100 texts)',
             'GET /health': 'Health check endpoint',
             'GET /metrics': 'API metrics and statistics',
-            'GET /': 'This documentation'
+            'GET /': 'This documentation',
+            'Model Management': {
+                'POST /api/models/upload': 'Upload custom model (tar.gz)',
+                'GET /api/models': 'List all custom models',
+                'GET /api/models/<model_id>': 'Get model details',
+                'POST /api/models/<model_id>/activate': 'Activate model version',
+                'DELETE /api/models/<model_id>': 'Delete model',
+                'POST /api/analyze/custom': 'Analyze using custom model'
+            }
         },
         'rate_limits': {
             'default': '1000 per day, 100 per hour',
@@ -463,6 +476,298 @@ def index():
             '/batch': '100 per hour'
         }
     })
+
+
+# ==================== Model Management Endpoints ====================
+
+@app.route('/api/models/upload', methods=['POST'])
+@limiter.limit("10 per hour")
+def upload_model():
+    """
+    Upload a custom sentiment analysis model
+
+    Request: multipart/form-data
+    - model_file: tar.gz archive containing the model
+    - name: Model name (required)
+    - description: Model description (optional)
+    - version: Version identifier (optional, auto-generated if not provided)
+
+    Response:
+    {
+        "success": true,
+        "model_id": "my-model",
+        "version_id": "v20240101120000",
+        "size_mb": 450.5,
+        "validation": {...}
+    }
+    """
+    try:
+        # Check if file is present
+        if 'model_file' not in request.files:
+            return jsonify({'error': 'No model_file provided'}), 400
+
+        file = request.files['model_file']
+        if file.filename == '':
+            return jsonify({'error': 'No file selected'}), 400
+
+        # Validate file extension
+        if not (file.filename.endswith('.tar.gz') or file.filename.endswith('.tgz')):
+            return jsonify({'error': 'File must be .tar.gz or .tgz format'}), 400
+
+        # Get form data
+        model_name = request.form.get('name', '').strip()
+        description = request.form.get('description', '').strip()
+        version = request.form.get('version', '').strip() or None
+
+        if not model_name:
+            return jsonify({'error': 'Model name is required'}), 400
+
+        # Validate model name
+        if not model_name.replace('-', '').replace('_', '').replace(' ', '').isalnum():
+            return jsonify({'error': 'Model name must be alphanumeric with spaces, hyphens, or underscores'}), 400
+
+        # Save uploaded file temporarily
+        with NamedTemporaryFile(delete=False, suffix='.tar.gz') as tmp_file:
+            file.save(tmp_file.name)
+            tmp_path = Path(tmp_file.name)
+
+        try:
+            # Upload model using manager
+            result = model_manager.upload_model(
+                model_name=model_name,
+                description=description,
+                tar_path=tmp_path,
+                version=version
+            )
+
+            if result['success']:
+                metrics['successful_requests'] += 1
+                return jsonify(result), 201
+            else:
+                metrics['failed_requests'] += 1
+                return jsonify(result), 400
+
+        finally:
+            # Cleanup temp file
+            if tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
+
+    except Exception as e:
+        metrics['failed_requests'] += 1
+        logger.error(f"Error uploading model: {e}", exc_info=True)
+        return jsonify({'error': 'Internal server error', 'message': str(e)}), 500
+
+
+@app.route('/api/models', methods=['GET'])
+def list_models():
+    """
+    List all custom models
+
+    Response:
+    {
+        "models": [
+            {
+                "model_id": "my-model",
+                "name": "My Model",
+                "description": "...",
+                "versions": [...],
+                "active_version": "v1"
+            }
+        ]
+    }
+    """
+    try:
+        models = model_manager.list_models()
+        return jsonify({'models': models}), 200
+    except Exception as e:
+        logger.error(f"Error listing models: {e}")
+        return jsonify({'error': 'Internal server error'}), 500
+
+
+@app.route('/api/models/<model_id>', methods=['GET'])
+def get_model(model_id):
+    """
+    Get details of a specific model
+
+    Response:
+    {
+        "model_id": "my-model",
+        "name": "My Model",
+        ...
+    }
+    """
+    try:
+        model = model_manager.get_model(model_id)
+        if model:
+            return jsonify(model.to_dict()), 200
+        else:
+            return jsonify({'error': 'Model not found'}), 404
+    except Exception as e:
+        logger.error(f"Error getting model: {e}")
+        return jsonify({'error': 'Internal server error'}), 500
+
+
+@app.route('/api/models/<model_id>/activate', methods=['POST'])
+def activate_model_version(model_id):
+    """
+    Activate a specific model version
+
+    Request body:
+    {
+        "version_id": "v1"
+    }
+
+    Response:
+    {
+        "success": true,
+        "model_id": "my-model",
+        "version_id": "v1"
+    }
+    """
+    try:
+        data = request.get_json()
+        if not data or 'version_id' not in data:
+            return jsonify({'error': 'version_id is required'}), 400
+
+        version_id = data['version_id']
+        result = model_manager.activate_version(model_id, version_id)
+
+        if result['success']:
+            return jsonify(result), 200
+        else:
+            return jsonify(result), 400
+
+    except Exception as e:
+        logger.error(f"Error activating version: {e}")
+        return jsonify({'error': 'Internal server error'}), 500
+
+
+@app.route('/api/models/<model_id>', methods=['DELETE'])
+def delete_model(model_id):
+    """
+    Delete a model and all its versions
+
+    Response:
+    {
+        "success": true,
+        "model_id": "my-model"
+    }
+    """
+    try:
+        result = model_manager.delete_model(model_id)
+        if result['success']:
+            return jsonify(result), 200
+        else:
+            return jsonify(result), 404
+    except Exception as e:
+        logger.error(f"Error deleting model: {e}")
+        return jsonify({'error': 'Internal server error'}), 500
+
+
+@app.route('/api/models/<model_id>/versions/<version_id>', methods=['DELETE'])
+def delete_model_version(model_id, version_id):
+    """
+    Delete a specific model version
+
+    Response:
+    {
+        "success": true,
+        "model_id": "my-model",
+        "version_id": "v1"
+    }
+    """
+    try:
+        result = model_manager.delete_version(model_id, version_id)
+        if result['success']:
+            return jsonify(result), 200
+        else:
+            return jsonify(result), 400
+    except Exception as e:
+        logger.error(f"Error deleting version: {e}")
+        return jsonify({'error': 'Internal server error'}), 500
+
+
+@app.route('/api/analyze/custom', methods=['POST'])
+@limiter.limit("500 per hour")
+@timing_decorator
+def analyze_custom_model():
+    """
+    Analyze sentiment using a custom model
+
+    Request body:
+    {
+        "text": "Your text here",
+        "model_id": "my-model",
+        "language": "en" (optional)
+    }
+
+    Response:
+    {
+        "sentiment": "positive",
+        "confidence": 0.95,
+        "model_id": "my-model",
+        "version_id": "v1"
+    }
+    """
+    try:
+        if not request.is_json:
+            return jsonify({'error': 'Content-Type must be application/json'}), 400
+
+        data = request.get_json()
+        text = data.get('text', '').strip()
+        model_id = data.get('model_id', '').strip()
+        language = data.get('language', 'unknown')
+
+        if not text:
+            return jsonify({'error': 'Text field is required'}), 400
+
+        if not model_id:
+            return jsonify({'error': 'model_id is required'}), 400
+
+        if len(text) > 5000:
+            return jsonify({'error': 'Text exceeds maximum length of 5000 characters'}), 400
+
+        # Get loaded model
+        custom_analyzer = model_manager.get_loaded_model(model_id)
+        if custom_analyzer is None:
+            return jsonify({'error': f'Model {model_id} not loaded. Ensure it has an active version.'}), 400
+
+        # Perform analysis
+        result = custom_analyzer(text)[0]
+        label = result['label'].lower()
+        score = result['score']
+
+        # Map to binary sentiment
+        if 'pos' in label or label == 'positive':
+            sentiment = 'positive'
+            confidence = score
+        elif 'neg' in label or label == 'negative':
+            sentiment = 'negative'
+            confidence = score
+        else:
+            sentiment = 'positive' if score > 0.5 else 'negative'
+            confidence = abs(score - 0.5) + 0.5
+
+        # Get active version info
+        model_info = model_manager.get_model(model_id)
+        version_id = model_info.active_version if model_info else None
+
+        response_data = {
+            'sentiment': sentiment,
+            'confidence': round(confidence, 4),
+            'model_id': model_id,
+            'version_id': version_id,
+            'latency_ms': round((time.time() - request.start_time) * 1000, 2),
+            'language': language
+        }
+
+        metrics['successful_requests'] += 1
+        return jsonify(response_data), 200
+
+    except Exception as e:
+        metrics['failed_requests'] += 1
+        logger.error(f"Error in custom model analysis: {e}", exc_info=True)
+        return jsonify({'error': 'Internal server error', 'message': str(e)}), 500
 
 
 @app.errorhandler(429)
