@@ -5,14 +5,18 @@ Handles 10K+ queries/day with <300ms latency and 99.5% uptime
 import os
 import time
 import logging
+import tarfile
+import shutil
+import uuid
 from functools import wraps
 from datetime import datetime, timedelta
 from collections import defaultdict
+from pathlib import Path
 
 from flask import Flask, request, jsonify
 from flask_limiter import Limiter
 from flask_limiter.util import get_remote_address
-from transformers import pipeline
+from transformers import pipeline, AutoModelForSequenceClassification, AutoTokenizer
 import redis
 import hashlib
 import json
@@ -27,6 +31,7 @@ logger = logging.getLogger(__name__)
 # Initialize Flask app
 app = Flask(__name__)
 app.config['JSON_SORT_KEYS'] = False
+app.config['MAX_CONTENT_LENGTH'] = 1024 * 1024 * 1024  # 1GB max upload size
 
 # Rate limiter configuration
 limiter = Limiter(
@@ -35,6 +40,19 @@ limiter = Limiter(
     default_limits=["1000 per day", "100 per hour"],
     storage_uri="memory://"
 )
+
+# Model storage configuration
+MODELS_DIR = Path(os.getenv('MODELS_DIR', '/app/models/custom'))
+if os.name == 'nt':  # Windows compatibility
+    MODELS_DIR = Path(os.getenv('MODELS_DIR', './models/custom'))
+MODELS_DIR.mkdir(parents=True, exist_ok=True)
+
+# Model registry and version management
+model_registry = {}
+active_model = None
+model_versions = defaultdict(list)
+DEFAULT_MODEL_NAME = "default-xlm-roberta"
+DEFAULT_MODEL = "cardiffnlp/twitter-xlm-roberta-base-sentiment"
 
 # Redis cache configuration (optional, falls back to in-memory)
 try:
@@ -69,33 +87,242 @@ metrics = {
 }
 
 
-def load_model():
-    """Load the sentiment analysis model on startup"""
-    global sentiment_analyzer
+class ModelManager:
+    """Manager for custom sentiment analysis models with versioning support"""
+    
+    def __init__(self):
+        self._load_existing_models()
+    
+    def _load_existing_models(self):
+        """Load all existing models from disk on startup"""
+        global model_registry, model_versions, active_model
+        
+        for model_dir in MODELS_DIR.iterdir():
+            if model_dir.is_dir():
+                model_name = model_dir.name
+                versions = []
+                for version_dir in sorted(model_dir.iterdir()):
+                    if version_dir.is_dir() and (version_dir / 'config.json').exists():
+                        version_id = version_dir.name
+                        versions.append({
+                            'version': version_id,
+                            'path': str(version_dir),
+                            'uploaded_at': datetime.fromtimestamp(version_dir.stat().st_mtime).isoformat()
+                        })
+                
+                if versions:
+                    model_versions[model_name] = versions
+                    model_registry[model_name] = {
+                        'name': model_name,
+                        'versions': len(versions),
+                        'latest_version': versions[-1]['version'],
+                        'is_custom': True
+                    }
+        
+        model_registry[DEFAULT_MODEL_NAME] = {
+            'name': DEFAULT_MODEL_NAME,
+            'versions': 1,
+            'latest_version': '1.0.0',
+            'is_custom': False,
+            'path': DEFAULT_MODEL
+        }
+        
+        active_model = DEFAULT_MODEL_NAME
+        logger.info(f"Loaded {len(model_registry)} models: {list(model_registry.keys())}")
+    
+    def validate_model_archive(self, archive_path):
+        """Validate uploaded model archive contains required HuggingFace model files"""
+        required_files = ['config.json', 'pytorch_model.bin', 'tokenizer.json']
+        found_files = set()
+        
+        try:
+            with tarfile.open(archive_path, 'r:gz') as tar:
+                for member in tar.getmembers():
+                    filename = os.path.basename(member.name)
+                    if filename in required_files:
+                        found_files.add(filename)
+                
+                missing = set(required_files) - found_files
+                if missing:
+                    return False, f"Missing required model files: {', '.join(missing)}"
+                
+                return True, "Model archive is valid"
+        except tarfile.TarError as e:
+            return False, f"Invalid tar.gz archive: {str(e)}"
+    
+    def extract_and_register_model(self, archive_path, model_name, version=None):
+        """Extract model archive and register it with versioning"""
+        if version is None:
+            version = f"v{len(model_versions[model_name]) + 1}.0.0"
+        
+        model_version_dir = MODELS_DIR / model_name / version
+        model_version_dir.mkdir(parents=True, exist_ok=True)
+        
+        try:
+            with tarfile.open(archive_path, 'r:gz') as tar:
+                tar.extractall(path=model_version_dir)
+            
+            self._fix_model_directory_structure(model_version_dir)
+            
+            model_info = {
+                'version': version,
+                'path': str(model_version_dir),
+                'uploaded_at': datetime.utcnow().isoformat(),
+                'size_bytes': sum(f.stat().st_size for f in model_version_dir.rglob('*') if f.is_file())
+            }
+            model_versions[model_name].append(model_info)
+            
+            model_registry[model_name] = {
+                'name': model_name,
+                'versions': len(model_versions[model_name]),
+                'latest_version': version,
+                'is_custom': True,
+                'path': str(model_version_dir)
+            }
+            
+            os.remove(archive_path)
+            return True, model_info
+        except Exception as e:
+            shutil.rmtree(model_version_dir, ignore_errors=True)
+            return False, str(e)
+    
+    def _fix_model_directory_structure(self, base_dir):
+        """Fix nested directory structure after extraction"""
+        config_files = list(base_dir.rglob('config.json'))
+        if config_files:
+            model_root = config_files[0].parent
+            if model_root != base_dir:
+                for item in model_root.iterdir():
+                    target = base_dir / item.name
+                    if target.exists():
+                        if target.is_dir():
+                            shutil.rmtree(target)
+                        else:
+                            target.unlink()
+                    shutil.move(str(item), str(base_dir))
+                
+                for item in base_dir.iterdir():
+                    if item.is_dir() and not any(item.iterdir()):
+                        shutil.rmtree(item)
+    
+    def load_custom_model(self, model_name, version=None):
+        """Load a custom model into memory"""
+        if model_name not in model_registry:
+            return None, f"Model {model_name} not found"
+        
+        if not model_registry[model_name]['is_custom']:
+            return load_default_pipeline(), None
+        
+        versions = model_versions[model_name]
+        if version is None:
+            version = versions[-1]['version']
+            model_path = versions[-1]['path']
+        else:
+            version_info = next((v for v in versions if v['version'] == version), None)
+            if not version_info:
+                return None, f"Version {version} not found for model {model_name}"
+            model_path = version_info['path']
+        
+        try:
+            logger.info(f"Loading custom model: {model_name} {version} from {model_path}")
+            model = AutoModelForSequenceClassification.from_pretrained(model_path)
+            tokenizer = AutoTokenizer.from_pretrained(model_path)
+            
+            pipeline_instance = pipeline(
+                "sentiment-analysis",
+                model=model,
+                tokenizer=tokenizer,
+                device=-1,
+                max_length=512,
+                truncation=True
+            )
+            
+            pipeline_instance("Test sentence for warm-up")
+            return pipeline_instance, None
+        except Exception as e:
+            logger.error(f"Failed to load custom model: {e}")
+            return None, str(e)
+    
+    def switch_active_model(self, model_name, version=None):
+        """Switch the active model used for analysis"""
+        global active_model, sentiment_analyzer
+        
+        if model_name not in model_registry:
+            return False, f"Model {model_name} not found"
+        
+        new_analyzer, error = self.load_custom_model(model_name, version)
+        if error:
+            return False, error
+        
+        sentiment_analyzer = new_analyzer
+        active_model = f"{model_name}:{version}" if version else model_name
+        
+        logger.info(f"Switched active model to: {active_model}")
+        return True, f"Successfully switched to {active_model}"
+    
+    def list_models(self):
+        """List all registered models with their versions"""
+        result = []
+        for name, info in model_registry.items():
+            model_data = info.copy()
+            if info['is_custom']:
+                model_data['versions_detail'] = model_versions[name]
+            result.append(model_data)
+        return result
+    
+    def delete_model(self, model_name):
+        """Delete a custom model"""
+        if model_name == DEFAULT_MODEL_NAME:
+            return False, "Cannot delete default model"
+        
+        if model_name not in model_registry:
+            return False, f"Model {model_name} not found"
+        
+        model_dir = MODELS_DIR / model_name
+        shutil.rmtree(model_dir, ignore_errors=True)
+        
+        del model_registry[model_name]
+        del model_versions[model_name]
+        
+        if active_model.startswith(model_name):
+            self.switch_active_model(DEFAULT_MODEL_NAME)
+        
+        return True, f"Model {model_name} deleted successfully"
+
+
+model_manager = ModelManager()
+
+
+def load_default_pipeline():
+    """Load the default sentiment analysis model"""
     try:
-        logger.info("Loading multilingual sentiment analysis model...")
+        logger.info("Loading default multilingual sentiment analysis model...")
         start_time = time.time()
         
-        # Using XLM-RoBERTa for multilingual support with good performance
-        # Alternative: "nlptown/bert-base-multilingual-uncased-sentiment" for 5-star
-        sentiment_analyzer = pipeline(
+        analyzer = pipeline(
             "sentiment-analysis",
-            model="cardiffnlp/twitter-xlm-roberta-base-sentiment",
-            tokenizer="cardiffnlp/twitter-xlm-roberta-base-sentiment",
-            device=-1,  # CPU, use 0 for GPU
+            model=DEFAULT_MODEL,
+            tokenizer=DEFAULT_MODEL,
+            device=-1,
             max_length=512,
             truncation=True
         )
         
-        # Warm up the model
-        sentiment_analyzer("This is a test sentence for model warm-up.")
+        analyzer("This is a test sentence for model warm-up.")
         
         load_time = time.time() - start_time
-        logger.info(f"Model loaded successfully in {load_time:.2f} seconds")
-        return True
+        logger.info(f"Default model loaded successfully in {load_time:.2f} seconds")
+        return analyzer
     except Exception as e:
-        logger.error(f"Failed to load model: {e}")
-        return False
+        logger.error(f"Failed to load default model: {e}")
+        return None
+
+
+def load_model():
+    """Load the sentiment analysis model on startup"""
+    global sentiment_analyzer
+    sentiment_analyzer = load_default_pipeline()
+    return sentiment_analyzer is not None
 
 
 def get_cache_key(text, language=None):
@@ -193,6 +420,8 @@ def health_check():
         'status': 'healthy' if model_status else 'unhealthy',
         'timestamp': datetime.utcnow().isoformat(),
         'model_loaded': model_status,
+        'active_model': active_model,
+        'custom_models_available': len([m for m in model_registry.values() if m['is_custom']]),
         'cache_status': cache_status,
         'uptime_seconds': time.time() - app.config.get('start_time', time.time()),
         'metrics': {
@@ -438,21 +667,195 @@ def batch_analyze():
         return jsonify({'error': 'Internal server error', 'message': str(e)}), 500
 
 
+@app.route('/api/models/upload', methods=['POST'])
+@limiter.limit("10 per hour")
+@timing_decorator
+def upload_model():
+    """
+    Upload a custom HuggingFace Transformers model
+    
+    Supports .tar.gz format, max 1GB. Archive must contain:
+    - config.json
+    - pytorch_model.bin
+    - tokenizer.json
+    
+    Form Data:
+    - model: .tar.gz model file
+    - model_name: Name for the model (optional)
+    - version: Specific version (optional, auto-incremented)
+    """
+    try:
+        if 'model' not in request.files:
+            return jsonify({'error': 'No model file provided'}), 400
+        
+        model_file = request.files['model']
+        if model_file.filename == '':
+            return jsonify({'error': 'No file selected'}), 400
+        
+        if not model_file.filename.endswith('.tar.gz'):
+            return jsonify({'error': 'Only .tar.gz archives are supported'}), 400
+        
+        model_name = request.form.get('model_name', '').strip()
+        if not model_name:
+            model_name = model_file.filename.replace('.tar.gz', '').replace(' ', '-').lower()
+        
+        version = request.form.get('version')
+        
+        temp_id = str(uuid.uuid4())
+        temp_path = MODELS_DIR / f"{temp_id}.tar.gz"
+        
+        try:
+            model_file.save(temp_path)
+            
+            file_size = temp_path.stat().st_size
+            if file_size > app.config['MAX_CONTENT_LENGTH']:
+                os.remove(temp_path)
+                return jsonify({
+                    'error': f'Model too large: {file_size / (1024**3):.2f}GB exceeds 1GB limit'
+                }), 413
+            
+            is_valid, validation_msg = model_manager.validate_model_archive(temp_path)
+            if not is_valid:
+                os.remove(temp_path)
+                return jsonify({'error': validation_msg}), 400
+            
+            success, result = model_manager.extract_and_register_model(
+                temp_path, model_name, version
+            )
+            
+            if not success:
+                return jsonify({'error': f'Failed to process model: {result}'}), 500
+            
+            metrics['successful_requests'] += 1
+            logger.info(f"Model uploaded successfully: {model_name} {result['version']}")
+            
+            return jsonify({
+                'success': True,
+                'message': 'Model uploaded and registered',
+                'model_name': model_name,
+                'version': result['version'],
+                'size_bytes': result['size_bytes'],
+                'uploaded_at': result['uploaded_at']
+            }), 201
+            
+        except Exception as e:
+            if temp_path.exists():
+                os.remove(temp_path)
+            raise e
+        
+    except Exception as e:
+        metrics['failed_requests'] += 1
+        logger.error(f"Error uploading model: {e}", exc_info=True)
+        return jsonify({'error': 'Upload failed', 'message': str(e)}), 500
+
+
+@app.route('/api/models', methods=['GET'])
+def list_models():
+    """List all registered models with version information"""
+    try:
+        models = model_manager.list_models()
+        return jsonify({
+            'count': len(models),
+            'active_model': active_model,
+            'models': models
+        }), 200
+    except Exception as e:
+        logger.error(f"Error listing models: {e}", exc_info=True)
+        return jsonify({'error': str(e)}), 500
+
+
+@app.route('/api/models/active', methods=['GET'])
+def get_active_model():
+    """Get current active model details"""
+    try:
+        model_info = model_registry.get(active_model.split(':')[0], {})
+        return jsonify({
+            'active_model': active_model,
+            'model_info': model_info
+        }), 200
+    except Exception as e:
+        logger.error(f"Error getting active model: {e}", exc_info=True)
+        return jsonify({'error': str(e)}), 500
+
+
+@app.route('/api/models/<model_name>/switch', methods=['POST'])
+@limiter.limit("20 per hour")
+def switch_model(model_name):
+    """
+    Switch active model to the specified model and version
+    
+    Request body (optional):
+    {
+        "version": "v1.0.0"
+    }
+    """
+    try:
+        data = request.get_json(silent=True) or {}
+        version = data.get('version')
+        
+        success, message = model_manager.switch_active_model(model_name, version)
+        
+        if not success:
+            return jsonify({'error': message}), 400
+        
+        metrics['successful_requests'] += 1
+        return jsonify({
+            'success': True,
+            'message': message,
+            'active_model': active_model
+        }), 200
+        
+    except Exception as e:
+        metrics['failed_requests'] += 1
+        logger.error(f"Error switching model: {e}", exc_info=True)
+        return jsonify({'error': str(e)}), 500
+
+
+@app.route('/api/models/<model_name>', methods=['DELETE'])
+@limiter.limit("10 per hour")
+def delete_model(model_name):
+    """Delete a custom model"""
+    try:
+        success, message = model_manager.delete_model(model_name)
+        
+        if not success:
+            return jsonify({'error': message}), 400
+        
+        return jsonify({
+            'success': True,
+            'message': message
+        }), 200
+        
+    except Exception as e:
+        logger.error(f"Error deleting model: {e}", exc_info=True)
+        return jsonify({'error': str(e)}), 500
+
+
 @app.route('/', methods=['GET'])
 def index():
     """API documentation endpoint"""
     return jsonify({
         'name': 'Sentiment Analysis API',
-        'version': '1.0.0',
-        'description': 'Production-grade multilingual sentiment analysis API',
+        'version': '1.1.0',
+        'description': 'Production-grade multilingual sentiment analysis API with custom model support',
         'performance': {
             'target_latency': '<300ms',
             'capacity': '10K+ queries/day',
             'uptime': '99.5%'
         },
+        'features': {
+            'custom_models': 'Upload and manage custom HuggingFace Transformers models',
+            'versioning': 'Full model versioning support',
+            'max_model_size': '1GB per model (.tar.gz)'
+        },
         'endpoints': {
             'POST /analyze': 'Single text sentiment analysis',
             'POST /batch': 'Batch sentiment analysis (max 100 texts)',
+            'POST /api/models/upload': 'Upload custom HuggingFace model (.tar.gz)',
+            'GET /api/models': 'List all available models',
+            'GET /api/models/active': 'Get current active model',
+            'POST /api/models/{name}/switch': 'Switch active model',
+            'DELETE /api/models/{name}': 'Delete custom model',
             'GET /health': 'Health check endpoint',
             'GET /metrics': 'API metrics and statistics',
             'GET /': 'This documentation'
@@ -460,7 +863,8 @@ def index():
         'rate_limits': {
             'default': '1000 per day, 100 per hour',
             '/analyze': '500 per hour',
-            '/batch': '100 per hour'
+            '/batch': '100 per hour',
+            '/api/models/upload': '10 per hour'
         }
     })
 
